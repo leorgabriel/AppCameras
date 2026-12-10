@@ -412,6 +412,114 @@ const NO_DECODER = window.isSecureContext
   ? 'Este navegador não decodifica o vídeo. Use outro navegador.'
   : 'Abra pelo endereço https para o navegador poder decodificar o vídeo.';
 
+/* ---------- live stream: reading and pacing ---------- */
+/** Calls `onRecord(flags, time, data)` for each [u32 length][u8 flags][u32 time][data] of a live stream. */
+async function readRecords(response, onRecord) {
+  const reader = response.body.getReader();
+  const parts = [];
+  let size = 0, head = null;
+  const take = n => {
+    const out = new Uint8Array(n);
+    for (let at = 0; at < n; ) {
+      const part = parts[0], k = Math.min(part.length, n - at);
+      out.set(part.subarray(0, k), at);
+      at += k;
+      if (k === part.length) parts.shift();
+      else parts[0] = part.subarray(k);
+    }
+    size -= n;
+    return out;
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    parts.push(value);
+    size += value.length;
+    for (;;) {
+      if (!head) {
+        if (size < 9) break;
+        head = new DataView(take(9).buffer);
+      }
+      const length = head.getUint32(0);
+      if (size < length) break;
+      onRecord(head.getUint8(4), head.getUint32(5), take(length));
+      head = null;
+    }
+  }
+}
+
+/*
+ * Shows pictures at the pace the camera took them. Over Wi-Fi they come in bursts:
+ * a big keyframe can take a second or more, then the pictures behind it arrive at
+ * once. Shown on arrival, the image freezes and jumps. Each picture is held just
+ * long enough to cover the worst delay of the last few seconds, and the hold
+ * shrinks slowly again once the network calms down.
+ */
+const PACE_WINDOW_MS = 10000; // how far back the worst delay is remembered
+const PACE_MAX_MS = 2000; // never hold a picture longer than this
+const PACE_MARGIN_MS = 40;
+const PACE_EASE_MS = 3; // the hold shrinks by this much per picture
+const PACE_QUEUE = 90; // more waiting than this (a hidden tab): show them all now
+function pacer(play) {
+  const queue = [], seen = [];
+  let last = null, media = 0, offset = null, timer = null;
+  const restart = () => {
+    flush();
+    seen.length = 0;
+    offset = null;
+  };
+  const flush = () => {
+    clearTimeout(timer);
+    timer = null;
+    while (queue.length) {
+      const item = queue.shift();
+      play(item.flags, item.media, item.data);
+    }
+  };
+  const run = () => {
+    timer = null;
+    const now = performance.now();
+    while (queue.length && queue[0].at <= now) {
+      const item = queue.shift();
+      play(item.flags, item.media, item.data);
+    }
+    if (queue.length) timer = setTimeout(run, queue[0].at - now);
+  };
+  return {
+    push(flags, time, data) {
+      const now = performance.now();
+      const step = last === null ? 0 : (time - last) | 0; // RTP time wraps: the signed difference
+      last = time;
+      if (step < 0 || step > 90000 * 3) restart(); // the camera's clock jumped
+      else media += step / 90;
+      // Stored pictures sent on arrival: show them at once, pace what follows.
+      if (flags & 4) {
+        restart();
+        return play(flags, media, data);
+      }
+      const transit = now - media;
+      seen.push([now, transit]);
+      while (seen[0][0] < now - PACE_WINDOW_MS) seen.shift();
+      let low = Infinity, high = -Infinity;
+      for (const [, t] of seen) {
+        if (t < low) low = t;
+        if (t > high) high = t;
+      }
+      const target = Math.min(high, low + PACE_MAX_MS) + PACE_MARGIN_MS;
+      offset = offset === null || target > offset ? target : Math.max(target, offset - PACE_EASE_MS);
+      const at = media + offset;
+      if (at <= now && !queue.length) return play(flags, media, data);
+      queue.push({ at, flags, media, data });
+      if (queue.length > PACE_QUEUE) return restart();
+      if (!timer) timer = setTimeout(run, Math.max(0, queue[0].at - now));
+    },
+    stop() {
+      clearTimeout(timer);
+      queue.length = 0;
+    },
+  };
+}
+
 /* ---------- live view ---------- */
 const canvas = $('view'), ctx = canvas.getContext('2d');
 let live = null; // { camera, abort }
@@ -426,6 +534,7 @@ function closeLive() {
   stopSound();
   stopTalk();
   hold(null);
+  live.pace?.stop();
   live.abort.abort();
   live.decoder?.state === 'configured' && live.decoder.close();
   live = null;
@@ -454,26 +563,13 @@ async function openLive(camera, forceCodec) {
   current.codec = stream.wire;
   videoStatus('Conectando…', true);
   try {
-    const reader = (await api(`/api/cameras/${camera.id}/video${asking(stream.server)}`, { signal: current.abort.signal })).body.getReader();
+    const response = await api(`/api/cameras/${camera.id}/video${asking(stream.server)}`, { signal: current.abort.signal });
     if (live === current && !current.decoder) videoStatus('Aguardando imagem…', true);
     if (stream.wire === 'hevc' && !forceCodec) {
       setTimeout(() => { if (live === current && !current.drew) { current.abort.abort(); openLive(camera, 'h264'); } }, 5000);
     }
-    let buffer = new Uint8Array(0), time = 0;
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const joined = new Uint8Array(buffer.length + value.length);
-      joined.set(buffer);
-      joined.set(value, buffer.length);
-      buffer = joined;
-      while (buffer.length >= 5) {
-        const length = new DataView(buffer.buffer, buffer.byteOffset).getUint32(0);
-        if (buffer.length < 5 + length) break;
-        decode(current, buffer[4], (time += 66000), buffer.slice(5, 5 + length));
-        buffer = buffer.subarray(5 + length);
-      }
-    }
+    current.pace = pacer((flags, media, data) => live === current && decode(current, flags, Math.round(media * 1000), data));
+    await readRecords(response, current.pace.push);
     if (live === current) videoStatus('O vídeo foi encerrado. Abra a câmera de novo.');
   } catch (error) {
     if (error.name !== 'AbortError') videoStatus(`Falha no vídeo: ${error.message}`);
@@ -575,38 +671,30 @@ function wallCell(camera) {
   const abort = new AbortController();
   const ctx = canvas.getContext('2d');
   let decoder = null, waiting = true;
+  const paint = (flags, media, data) => {
+    if (abort.signal.aborted) return;
+    if (flags & 2) return void (waiting = true);
+    if (!decoder || decoder.state === 'closed') {
+      decoder = new VideoDecoder({ output: f => { if (canvas.width !== f.displayWidth) { canvas.width = f.displayWidth; canvas.height = f.displayHeight; } ctx.drawImage(f, 0, 0); f.close(); }, error: () => {} });
+      decoder.configure(CODECS[stream.wire]); waiting = true;
+    }
+    const key = flags & 1;
+    if (waiting && !key) return;
+    waiting = false;
+    try { decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: Math.round(media * 1000), data })); } catch {}
+  };
+  const pace = pacer(paint);
+  let stream = null;
   (async () => {
-    const stream = await streamCodec(camera);
+    stream = await streamCodec(camera);
     if (!stream || abort.signal.aborted) { if (!stream) label.textContent = `${camera.name} — navegador não decodifica`; return; }
     try {
-      const reader = (await api(`/api/cameras/${camera.id}/video${asking(stream.server)}`, { signal: abort.signal })).body.getReader();
-      let buffer = new Uint8Array(0), time = 0;
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done || abort.signal.aborted) break;
-        const joined = new Uint8Array(buffer.length + value.length);
-        joined.set(buffer); joined.set(value, buffer.length); buffer = joined;
-        while (buffer.length >= 5) {
-          const length = new DataView(buffer.buffer, buffer.byteOffset).getUint32(0);
-          if (buffer.length < 5 + length) break;
-          const flags = buffer[4], data = buffer.slice(5, 5 + length);
-          buffer = buffer.subarray(5 + length);
-          if (flags & 2) { waiting = true; continue; }
-          if (!decoder || decoder.state === 'closed') {
-            decoder = new VideoDecoder({ output: f => { if (canvas.width !== f.displayWidth) { canvas.width = f.displayWidth; canvas.height = f.displayHeight; } ctx.drawImage(f, 0, 0); f.close(); }, error: () => {} });
-            decoder.configure(CODECS[stream.wire]); waiting = true;
-          }
-          const key = flags & 1;
-          if (waiting && !key) continue;
-          waiting = false;
-          try { decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: (time += 66000), data })); } catch {}
-        }
-      }
+      await readRecords(await api(`/api/cameras/${camera.id}/video${asking(stream.server)}`, { signal: abort.signal }), pace.push);
     } catch (error) {
       if (error.name !== 'AbortError') label.textContent = `${camera.name} — sem vídeo`;
     }
   })();
-  return { node, stop: () => { abort.abort(); if (decoder && decoder.state !== 'closed') decoder.close(); } };
+  return { node, stop: () => { abort.abort(); pace.stop(); if (decoder && decoder.state !== 'closed') decoder.close(); } };
 }
 function closeWall() {
   for (const cell of wallCells) cell.stop();

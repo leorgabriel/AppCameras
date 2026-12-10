@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { createRecorder } from '../../src/application/recorder.ts';
 import { SEGMENT_MS, STALL_MS } from '../../src/constants.ts';
 import type { Camera } from '../../src/domain/camera.ts';
-import { expired } from '../../src/domain/recording.ts';
+import { clipClock, expired } from '../../src/domain/recording.ts';
 import { createRecordingStore } from '../../src/infrastructure/recording-store.ts';
 
 type Frame = { data: Uint8Array; key: boolean; damaged: boolean };
@@ -100,4 +100,14 @@ test('deletes what is too old, then the oldest that does not fit', () => {
   assert.deepEqual(expired(all, 400, 1000, 10).map(s => s.start), [100]);
   assert.deepEqual(expired(all, 400, 150, 100).map(s => s.start), [100, 200]);
   assert.deepEqual(expired(all, 400, 1000, 100), []);
+});
+
+test('a clip keeps the timing of the camera clock, across a wrap and a new session', () => {
+  const clock = clipClock();
+  const start = 0xffffffff - 90 * 100; // the RTP clock wraps 100 ms in
+  // pictures stored before the motion arrive together, but keep their spacing
+  assert.deepEqual([0, 83, 167].map(ms => clock((start + ms * 90) >>> 0)), [0, 83, 167]);
+  // a new session starts its clock anywhere: carry on, never jump back
+  assert.equal(clock(0x40000000), 167);
+  assert.equal(clock(0x40000000 + 83 * 90), 250);
 });

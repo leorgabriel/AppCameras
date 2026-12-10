@@ -24,9 +24,11 @@ export type RecordingStore = {
   remove(segment: Segment): void;
   purge(cameraId: string): void;
 };
+/** One picture. `time` is the camera's RTP clock (90 kHz, wraps at 2^32), when known. */
+export type SourceFrame = { data: Uint8Array; key: boolean; damaged: boolean; time?: number };
 /** A camera's video, from opening until `stop`. A failure shows as silence. */
 export type VideoSource = {
-  open(camera: Camera, onFrame: (frame: { data: Uint8Array; key: boolean; damaged: boolean }) => void): { stop(): Promise<void> };
+  open(camera: Camera, onFrame: (frame: SourceFrame) => void): { stop(): Promise<void> };
 };
 /** One-off questions to a camera. */
 export type CameraProbe = {

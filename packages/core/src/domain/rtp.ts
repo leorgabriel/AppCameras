@@ -1,7 +1,10 @@
 // RTP reordering and HEVC/H.264 depacketizing.
 import { concat } from './bytes.ts';
 
-export type VideoFrame = { key: boolean; damaged: boolean; data: Uint8Array };
+/** One picture. `time` is its RTP timestamp (90 kHz clock, wraps at 2^32). */
+export type VideoFrame = { key: boolean; damaged: boolean; data: Uint8Array; time: number };
+
+const rtpTime = (packet: Uint8Array): number => ((packet[4] << 24) | (packet[5] << 16) | (packet[6] << 8) | packet[7]) >>> 0;
 
 const START = Uint8Array.of(0, 0, 0, 1);
 
@@ -72,6 +75,7 @@ export class HevcDepacketizer {
   private unit: Uint8Array[] = [];
   private fragments: Uint8Array[] | null = null;
   private damaged = false;
+  private time = 0;
 
   private emit: (frame: VideoFrame) => void;
 
@@ -88,6 +92,7 @@ export class HevcDepacketizer {
     const { start, end } = payloadOf(packet);
     const p = packet.subarray(start, end);
     if (p.length < 3) return;
+    this.time = rtpTime(packet);
     const type = (p[0] >> 1) & 0x3f;
     if (type === 48) {
       for (let i = 2; i + 2 <= p.length; ) {
@@ -125,7 +130,7 @@ export class HevcDepacketizer {
       return type >= 16 && type <= 23;
     });
     const sets = key ? [32, 33, 34].map(t => this.params.get(t)).filter((n): n is Uint8Array => !!n) : [];
-    this.emit({ key, damaged: this.damaged, data: concat([...sets, ...nals].flatMap(n => [START, n])) });
+    this.emit({ key, damaged: this.damaged, data: concat([...sets, ...nals].flatMap(n => [START, n])), time: this.time });
     this.damaged = false;
   }
 }
@@ -136,6 +141,7 @@ export class H264Depacketizer {
   private unit: Uint8Array[] = [];
   private fragments: Uint8Array[] | null = null;
   private damaged = false;
+  private time = 0;
 
   private emit: (frame: VideoFrame) => void;
 
@@ -152,6 +158,7 @@ export class H264Depacketizer {
     const { start, end } = payloadOf(packet);
     const p = packet.subarray(start, end);
     if (p.length < 1) return;
+    this.time = rtpTime(packet);
     const type = p[0] & 0x1f;
     if (type === 24) {
       // STAP-A: one byte header, then [u16 size][NAL] repeated.
@@ -190,7 +197,7 @@ export class H264Depacketizer {
     if (!nals.length) return;
     const key = nals.some(n => (n[0] & 0x1f) === 5);
     const sets = key ? [7, 8].map(t => this.params.get(t)).filter((n): n is Uint8Array => !!n) : [];
-    this.emit({ key, damaged: this.damaged, data: concat([...sets, ...nals].flatMap(n => [START, n])) });
+    this.emit({ key, damaged: this.damaged, data: concat([...sets, ...nals].flatMap(n => [START, n])), time: this.time });
     this.damaged = false;
   }
 }

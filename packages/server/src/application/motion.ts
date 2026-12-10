@@ -3,7 +3,7 @@
 // are watched; detection runs on the camera, so idle cost is just a long poll.
 import { MOTION_LINGER_MS, MOTION_MAX_AGE_MS, MOTION_MAX_EVENTS, MOTION_MAX_MS } from '../constants.ts';
 import type { Camera } from '../domain/camera.ts';
-import { expired, frameRecord, type Segment } from '../domain/recording.ts';
+import { clipClock, expired, frameRecord, type Segment } from '../domain/recording.ts';
 import type { Clock, SegmentWriter, VideoSource } from './ports.ts';
 import { watchMotion, type MotionWatch } from '../infrastructure/motion-events.ts';
 import type { MotionStore } from '../infrastructure/motion-store.ts';
@@ -26,6 +26,11 @@ type Capture = {
   gotThumb: boolean;
   endAt: number; // stop once motion has been quiet until here
   hardStop: ReturnType<typeof setTimeout>;
+  /**
+   * The source hands over the pictures since the last keyframe at once (a few
+   * seconds from before the motion): the camera's clock says when each was taken.
+   */
+  clock: (time: number) => number;
 };
 
 export function createMotion(options: MotionOptions) {
@@ -71,6 +76,7 @@ export function createMotion(options: MotionOptions) {
       gotThumb: false,
       endAt: start + MOTION_LINGER_MS,
       hardStop: setTimeout(() => finish(camera.id), MOTION_MAX_MS),
+      clock: clipClock(),
     };
     captures.set(camera.id, capture);
     capture.stream = source.open(camera, frame => {
@@ -87,7 +93,7 @@ export function createMotion(options: MotionOptions) {
           store.saveThumb(camera.id, start, frame.data);
           capture.gotThumb = true;
         }
-        capture.writer.write(frameRecord(frame.data, frame.key, now() - start));
+        capture.writer.write(frameRecord(frame.data, frame.key, frame.time === undefined ? now() - start : capture.clock(frame.time)));
       } catch (error) {
         log(`motion clip of camera ${camera.id}: ${(error as Error).message}`);
         finish(camera.id);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { alawToPcm, concat, fromBase64, toBase64 } from '../../src/domain/bytes.ts';
-import { HevcDepacketizer, Reorder, type VideoFrame } from '../../src/domain/rtp.ts';
+import { H264Depacketizer, HevcDepacketizer, Reorder, type VideoFrame } from '../../src/domain/rtp.ts';
 import { bounded, MAX_ZOOM, NO_ZOOM, pinch } from '../../src/domain/zoom.ts';
 
 const rtp = (seq: number, marker: boolean, payload: number[]) =>
@@ -48,6 +48,23 @@ test('gives up on a lost packet, counts it and marks the frame', async () => {
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(reorder.lost, 1);
   assert.deepEqual(frames.map(f => f.damaged), [false, true]);
+});
+
+test('each frame carries its RTP timestamp, read as unsigned', () => {
+  const at = (seq: number, time: number, payload: number[]) => {
+    const packet = rtp(seq, true, payload);
+    new DataView(packet.buffer).setUint32(4, time);
+    return packet;
+  };
+  const hevc: VideoFrame[] = [];
+  const h265 = new HevcDepacketizer(frame => hevc.push(frame));
+  h265.push(at(1, 7500, [19 << 1, 1, 9]));
+  h265.push(at(2, 0xfffffff0, [1 << 1, 1, 9]));
+  assert.deepEqual(hevc.map(f => f.time), [7500, 0xfffffff0]);
+  const avc: VideoFrame[] = [];
+  const h264 = new H264Depacketizer(frame => avc.push(frame));
+  h264.push(at(1, 90000, [0x65, 9]));
+  assert.deepEqual(avc.map(f => [f.key, f.time]), [[true, 90000]]);
 });
 
 test('zoom keeps the point under the fingers and stays inside the picture', () => {

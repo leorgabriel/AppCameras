@@ -9,6 +9,7 @@ import path from 'node:path';
 
 import { createAuth } from './application/auth.ts';
 import { createConversion } from './application/conversion.ts';
+import { createFeeds } from './application/feeds.ts';
 import { createHome } from './application/home.ts';
 import { createPreviews } from './application/previews.ts';
 import { createRecorder } from './application/recorder.ts';
@@ -34,19 +35,23 @@ const localOnly = host === LOOPBACK;
 const repositories = openRepositories(data);
 const { initialPasswordFile } = ensureAdmin(data, repositories, scryptHasher, randomIds, process.env.CAMAPP_PASSWORD);
 const conversion = createConversion(ffmpegTranscoder());
-const gateway = createCameraGateway(console.log, conversion);
+// One session per camera, shared by everyone. Kept open even with nobody watching
+// (unless CAMAPP_WARM=0), so a camera opens at once and motion clips start a bit before the motion.
+const warm = process.env.CAMAPP_WARM !== '0';
+const feeds = createFeeds(cameraVideoSource(), { warm: () => (warm ? repositories.cameras.list() : []), log: console.log });
+const gateway = createCameraGateway(console.log, conversion, feeds);
 const auth = createAuth(repositories, scryptHasher, randomIds);
 const recordings = createRecordingStore(path.join(data, 'recordings'));
 const recorder = createRecorder({
   cameras: repositories.cameras.list,
-  source: cameraVideoSource(),
+  source: feeds.source(false),
   store: recordings,
   maxAgeMs: Number(process.env.CAMAPP_RECORD_DAYS || DEFAULT_RECORD_DAYS) * 24 * 60 * 60 * 1000,
   maxBytes: Number(process.env.CAMAPP_RECORD_GB || DEFAULT_RECORD_GB) * 1e9,
   log: console.log,
 });
 const motionStore = createMotionStore(process.env.CAMAPP_MOTION_DIR || path.join(data, 'motion'));
-const motion = createMotion({ cameras: repositories.cameras.list, source: cameraVideoSource(), store: motionStore, log: console.log });
+const motion = createMotion({ cameras: repositories.cameras.list, source: feeds.source(true), store: motionStore, log: console.log });
 // After any change of access, members reconnect and are checked again.
 const home = createHome(
   repositories,
@@ -56,6 +61,7 @@ const home = createHome(
   () => gateway.disconnect(userId => repositories.users.list().some(u => u.id === userId && u.role === 'admin')),
   removed => {
     if (removed) {
+      void feeds.forget(removed);
       recorder.forget(removed);
       motion.forget(removed);
     }
@@ -72,7 +78,7 @@ const handler = createHandler({
   gateway,
   recorder,
   recordings,
-  previews: createPreviews(cameraProbe),
+  previews: createPreviews(cameraProbe(feeds)),
   conversion,
   motion,
   motionStore,
@@ -86,9 +92,13 @@ server.listen(port, bind, () => {
   if (initialPasswordFile) console.log(`first access: user "${ADMIN_USERNAME}", password in ${initialPasswordFile}`);
   recorder.sync();
   motion.sync();
-  setInterval(() => recorder.tick(), RECORDER_TICK_MS);
+  feeds.tick();
+  setInterval(() => {
+    feeds.tick();
+    recorder.tick();
+  }, RECORDER_TICK_MS);
 });
 // Always close camera sessions, so cameras stop streaming to us.
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(signal, () => void Promise.all([gateway.close(), recorder.close(), motion.close()]).finally(() => process.exit(0)));
+  process.on(signal, () => void Promise.all([gateway.close(), recorder.close(), motion.close()]).then(() => feeds.close()).finally(() => process.exit(0)));
 }

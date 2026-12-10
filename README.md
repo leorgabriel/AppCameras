@@ -96,6 +96,7 @@ Ele mostra uma senha temporária. Inicie o CamApp de novo e entre com ela: o app
 | `CAMAPP_DATA` | Pasta das câmeras, contas e certificados | `data` |
 | `CAMAPP_MOTION_DIR` | Pasta dos clipes de movimento (ex.: outro disco) | `data/motion` |
 | `CAMAPP_PASSWORD` | Senha fixa do `admin` | gerada |
+| `CAMAPP_WARM` | `0` = só conecta na câmera quando alguém abre (economiza rede, mas a imagem demora alguns segundos para aparecer) | `1` |
 
 ## Segurança
 

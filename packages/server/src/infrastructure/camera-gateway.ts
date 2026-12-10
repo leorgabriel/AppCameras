@@ -22,7 +22,16 @@ import {
 } from '@camapp/core';
 import { nodePlatform } from '@camapp/core/node';
 
-import { DIAGNOSIS_SECONDS, MAX_AUDIO_BACKLOG, MAX_VIDEO_BACKLOG, PREVIEW_WAIT_MS, REACH_MS, VIRTUAL_INTERFACES } from '../constants.ts';
+import {
+  DIAGNOSIS_SECONDS,
+  MAX_AUDIO_BACKLOG,
+  MAX_PENDING_TIMES,
+  MAX_VIDEO_BACKLOG,
+  REACH_MS,
+  RTP_FRAME_GUESS,
+  VIRTUAL_INTERFACES,
+} from '../constants.ts';
+import { createFeeds, type Feeds } from '../application/feeds.ts';
 import type { Conversion } from '../application/conversion.ts';
 import type { CameraProbe, Converter, VideoSource } from '../application/ports.ts';
 import type { Camera } from '../domain/camera.ts';
@@ -49,13 +58,14 @@ export const cameraVideoSource = (log: (line: string) => void = console.log): Vi
       reorderMs: VIDEO_REORDER_MS,
       onVideo: onFrame,
     });
-    const started = session.start().catch(error => log(`recording of camera ${camera.id}: ${(error as Error).message}`));
+    const started = session.start().catch(error => log(`video of camera ${camera.id}: ${(error as Error).message}`));
     // Stopping during the handshake would leave the camera streaming.
     return { stop: () => started.then(() => session.stop()) };
   },
 });
 
-export const cameraProbe: CameraProbe = {
+/** Whether a camera answers; its picture comes from the shared feed. */
+export const cameraProbe = (feeds: Feeds): CameraProbe => ({
   async reachable(camera) {
     try {
       (await nodePlatform.connect(camera.host, RTSP_PORT, REACH_MS)).close();
@@ -64,32 +74,15 @@ export const cameraProbe: CameraProbe = {
       return false;
     }
   },
-  /** Opens the stream just long enough for one clean keyframe. */
-  async keyframe(camera) {
-    let found: (data: Uint8Array | null) => void = () => {};
-    const first = new Promise<Uint8Array | null>(resolve => (found = resolve));
-    const session = new RtspSession(nodePlatform, {
-      host: camera.host,
-      user: camera.user,
-      password: camera.password,
-      path: camera.capabilities.videoPath,
-      onVideo: frame => {
-        if (frame.key && !frame.damaged) found(frame.data);
-      },
-    });
-    const timer = setTimeout(() => found(null), PREVIEW_WAIT_MS);
-    try {
-      await session.start();
-      return await first;
-    } finally {
-      clearTimeout(timer);
-      await session.stop();
-    }
-  },
-};
+  keyframe: camera => feeds.keyframe(camera),
+});
 
-export function createCameraGateway(log: (line: string) => void = console.log, conversion?: Conversion) {
-  const viewers = new Map<MediaSink, { userId: string; session: RtspSession; converter: Converter | null }>();
+export function createCameraGateway(
+  log: (line: string) => void = console.log,
+  conversion?: Conversion,
+  feeds: Feeds = createFeeds(cameraVideoSource(log)),
+) {
+  const viewers = new Map<MediaSink, { userId: string; session: { stop(): Promise<void> }; converter: Converter | null }>();
   const panners = new Map<string, (direction: Direction | null | 'halt') => void>();
   const talkers = new Map<string, Talker>();
 
@@ -100,56 +93,75 @@ export function createCameraGateway(log: (line: string) => void = console.log, c
     await viewer?.session.stop();
   };
 
-  return {
-    /** Video messages are [u32 length][u8 flags: 1 key, 2 damaged][Annex B]; audio is raw A-law. */
-    async relay(camera: Camera, media: 'video' | 'audio', userId: string, sink: MediaSink, h264 = false): Promise<void> {
-      const picture = (data: Uint8Array, flags: number) => {
-        const head = Buffer.alloc(5);
-        head.writeUInt32BE(data.length, 0);
-        head.writeUInt8(flags, 4);
-        sink.write(Buffer.concat([head, data]));
-      };
-      let converter: Converter | null = null;
-      if (h264 && media === 'video') {
-        try {
-          converter = conversion!.open(({ data, key }) => {
-            if (sink.backlog() <= MAX_VIDEO_BACKLOG) picture(data, key ? 1 : 0);
-          });
-        } catch (error) {
-          log(`video of camera ${camera.id}: ${(error as Error).message}`);
-          return sink.end();
-        }
-        // Without a working converter the viewer must not wait for ever.
-        converter.done.catch(error => {
-          log(`video conversion: ${(error as Error).message}`);
-          void stop(sink);
-          sink.end();
+  /**
+   * Video messages are [u32 length][u8 flags][u32 RTP time, 90 kHz][Annex B].
+   * Flags: 1 key, 2 damaged, 4 catch-up (stored pictures sent at once on arrival).
+   */
+  const relayVideo = (camera: Camera, userId: string, sink: MediaSink, h264: boolean): void => {
+    // Once behind, skip to the next keyframe: pictures after a gap would decode as garbage.
+    let lagging = false;
+    const picture = (data: Uint8Array, flags: number, time: number) => {
+      if (lagging && !(flags & 1)) return;
+      lagging = sink.backlog() > MAX_VIDEO_BACKLOG;
+      if (lagging) return;
+      const head = Buffer.alloc(9);
+      head.writeUInt32BE(data.length, 0);
+      head.writeUInt8(flags, 4);
+      head.writeUInt32BE(time >>> 0, 5);
+      sink.write(Buffer.concat([head, data]));
+    };
+    let converter: Converter | null = null;
+    // The converter gives one picture per picture in, in order: their times wait here.
+    const times: { time: number; replay: boolean }[] = [];
+    let stamp = { time: 0, replay: false };
+    if (h264) {
+      try {
+        converter = conversion!.open(({ data, key }) => {
+          stamp = times.shift() ?? { time: stamp.time + RTP_FRAME_GUESS, replay: false };
+          picture(data, (key ? 1 : 0) | (stamp.replay ? 4 : 0), stamp.time);
         });
+      } catch (error) {
+        log(`video of camera ${camera.id}: ${(error as Error).message}`);
+        return sink.end();
       }
-      // A converter needs a clean start, and again after a loss.
-      let waitingKey = true;
+      // Without a working converter the viewer must not wait for ever.
+      converter.done.catch(error => {
+        log(`video conversion: ${(error as Error).message}`);
+        void stop(sink);
+        sink.end();
+      });
+    }
+    // A converter needs a clean start, and again after a loss.
+    let waitingKey = true;
+    const session = feeds.watch(camera, (frame, replay) => {
+      const time = frame.time ?? 0;
+      if (!converter) return picture(frame.data, (frame.key ? 1 : 0) | (frame.damaged ? 2 : 0) | (replay ? 4 : 0), time);
+      if (frame.damaged || converter.behind()) return void (waitingKey = true);
+      if (waitingKey && !frame.key) return;
+      waitingKey = false;
+      times.push({ time, replay });
+      if (times.length > MAX_PENDING_TIMES) times.shift();
+      converter.push(frame.data);
+    });
+    viewers.set(sink, { userId, session, converter });
+  };
+
+  return {
+    /** Video: see relayVideo. Audio is raw A-law. */
+    async relay(camera: Camera, media: 'video' | 'audio', userId: string, sink: MediaSink, h264 = false): Promise<void> {
+      if (media === 'video') return relayVideo(camera, userId, sink, h264);
       const session = new RtspSession(nodePlatform, {
         host: camera.host,
         user: camera.user,
         password: camera.password,
-        path: media === 'video' ? camera.capabilities.videoPath : AUDIO_STREAM,
+        path: AUDIO_STREAM,
         media,
-        reorderMs: media === 'video' ? VIDEO_REORDER_MS : AUDIO_REORDER_MS,
-        onVideo: frame => {
-          if (!converter) {
-            if (sink.backlog() <= MAX_VIDEO_BACKLOG) picture(frame.data, (frame.key ? 1 : 0) | (frame.damaged ? 2 : 0));
-            return;
-          }
-          if (frame.damaged || converter.behind()) return void (waitingKey = true);
-          if (waitingKey && !frame.key) return;
-          waitingKey = false;
-          converter.push(frame.data);
-        },
+        reorderMs: AUDIO_REORDER_MS,
         onAudio: payload => {
           if (sink.backlog() < MAX_AUDIO_BACKLOG) sink.write(payload);
         },
       });
-      viewers.set(sink, { userId, session, converter });
+      viewers.set(sink, { userId, session, converter: null });
       try {
         await session.start();
       } catch (error) {
