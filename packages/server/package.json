@@ -1,0 +1,14 @@
+{
+  "name": "@camapp/server",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "tsc -p tsconfig.json && node --test \"test/**/*.test.ts\"",
+    "reset-password": "node src/reset-password.ts"
+  },
+  "dependencies": {
+    "@camapp/core": "0.1.0"
+  }
+}

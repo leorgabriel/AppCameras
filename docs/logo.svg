@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="CamApp">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1a2233"/><stop offset="1" stop-color="#0b0d12"/></linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4f6fa"/><stop offset="1" stop-color="#c9d0dc"/></linearGradient>
+    <radialGradient id="lens" cx=".4" cy=".35" r=".7"><stop offset="0" stop-color="#8fb6ff"/><stop offset=".55" stop-color="#4f8cff"/><stop offset="1" stop-color="#2456c9"/></radialGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="230" fill="url(#bg)"/>
+  <!-- webcam: stand, body, lens, status light -->
+  <g transform="translate(0 20)">
+    <rect x="452" y="668" width="120" height="110" rx="20" fill="#c9d0dc"/>
+    <rect x="312" y="760" width="400" height="64" rx="32" fill="url(#body)"/>
+    <circle cx="512" cy="440" r="280" fill="url(#body)"/>
+    <circle cx="512" cy="440" r="170" fill="#0b0d12"/>
+    <circle cx="512" cy="440" r="118" fill="url(#lens)"/>
+    <circle cx="470" cy="398" r="34" fill="#fff" opacity=".85"/>
+    <circle cx="512" cy="215" r="18" fill="#34d399"/>
+  </g>
+</svg>

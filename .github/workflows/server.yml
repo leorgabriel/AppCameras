@@ -1,0 +1,38 @@
+name: server
+
+# Hosted runners only. This project is self-hosted by its users: there is no
+# deployment from this repository.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm test
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image and check that it answers
+        run: |
+          docker build -t camapp .
+          docker run -d --name camapp --network host -e CAMAPP_HOST=127.0.0.1 camapp
+          for i in $(seq 1 30); do
+            curl -sf -o /dev/null http://127.0.0.1:8080/ && exit 0
+            sleep 2
+          done
+          docker logs camapp
+          exit 1

@@ -1,0 +1,18 @@
+{
+  "name": "camapp",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "npm run build -w @camapp/core",
+    "test": "npm run build && npm test --workspaces",
+    "diagnose": "node packages/core/src/cli.ts",
+    "start": "npm run build && node packages/server/src/server.ts"
+  },
+  "license": "Apache-2.0"
+}

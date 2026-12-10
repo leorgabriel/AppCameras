@@ -1,0 +1,20 @@
+# Host network: the camera sends video over UDP straight to the server.
+services:
+  camapp:
+    build: .
+    image: camapp
+    container_name: camapp
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      # the server's address on your network; https is used for it
+      CAMAPP_HOST: ${CAMAPP_HOST:?set CAMAPP_HOST to this machine's LAN address}
+      CAMAPP_PORT: ${CAMAPP_PORT:-8080}
+      CAMAPP_PASSWORD: ${CAMAPP_PASSWORD:-}
+      # recordings are deleted past either limit
+      CAMAPP_RECORD_GB: ${CAMAPP_RECORD_GB:-20}
+      CAMAPP_RECORD_DAYS: ${CAMAPP_RECORD_DAYS:-7}
+    volumes:
+      - camapp-data:/data
+volumes:
+  camapp-data:

@@ -1,0 +1,15 @@
+CamApp
+Copyright CamApp contributors
+
+Baseado no KatzCam Server (https://github.com/theguitarvity/katzcam-server),
+Copyright KatzCam contributors, licenciado sob Apache-2.0.
+
+The talk-back wire format in packages/core/src/protocols/intercom.ts follows the
+description published by github.com/realldz/yoosee-intercom (MIT License).
+
+The Inter typeface in packages/server/public/fonts is licensed under the SIL Open
+Font License 1.1 (see LICENSE-Inter.txt there).
+
+CamApp is an independent project, not affiliated with or endorsed by Yoosee,
+Gwell, XMeye or any camera maker. Product names are used only to describe
+compatibility.
