@@ -22,6 +22,10 @@ export const MAX_VIDEO_BACKLOG = 2_000_000;
 export const FEED_LINGER_MS = 5 * 60_000;
 /** Pictures since the last keyframe, kept for newcomers (a 4 s GOP is ~1.2 MB measured). */
 export const FEED_CACHE_BYTES = 6_000_000;
+/** Sound kept for newcomers, so motion clips have sound from before the motion too. */
+export const FEED_SOUND_MS = 6_000;
+/** G.711 as both cameras send it (`a=rtpmap:8 PCMA/8000`, measured). */
+export const DEFAULT_SOUND_RATE = 8_000;
 /** One picture at 12 fps on the RTP 90 kHz clock (both cameras measured at 12 fps). */
 export const RTP_FRAME_GUESS = 7_500;
 /** Times of pictures waiting in a converter: far more than it ever holds. */

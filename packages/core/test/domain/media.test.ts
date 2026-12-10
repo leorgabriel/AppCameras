@@ -4,6 +4,7 @@ import test from 'node:test';
 import { alawToPcm, concat, fromBase64, toBase64 } from '../../src/domain/bytes.ts';
 import { H264Depacketizer, HevcDepacketizer, Reorder, type VideoFrame } from '../../src/domain/rtp.ts';
 import { bounded, MAX_ZOOM, NO_ZOOM, pinch } from '../../src/domain/zoom.ts';
+import { pcmaRate } from '../../src/protocols/rtsp.ts';
 
 const rtp = (seq: number, marker: boolean, payload: number[]) =>
   Uint8Array.from([0x80, marker ? 0xe0 : 0x60, seq >> 8, seq & 0xff, 0, 0, 0, 1, 0, 0, 0, 2, ...payload]);
@@ -65,6 +66,14 @@ test('each frame carries its RTP timestamp, read as unsigned', () => {
   const h264 = new H264Depacketizer(frame => avc.push(frame));
   h264.push(at(1, 90000, [0x65, 9]));
   assert.deepEqual(avc.map(f => [f.key, f.time]), [[true, 90000]]);
+});
+
+test('sound is taken only as G.711 A-law, at the rate the camera states', () => {
+  // as both cameras describe it (measured)
+  assert.equal(pcmaRate('audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=control:trackID=4\r\n'), 8000);
+  assert.equal(pcmaRate('audio 0 RTP/AVP 97\r\na=rtpmap:97 PCMA/16000\r\n'), 16000);
+  assert.equal(pcmaRate('audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n'), 0);
+  assert.equal(pcmaRate('audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/16000\r\n'), 0);
 });
 
 test('zoom keeps the point under the fingers and stays inside the picture', () => {

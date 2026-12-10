@@ -165,7 +165,11 @@ export function createHandler(options: HttpOptions) {
     }
     if ((action === 'video' || action === 'audio') && req.method === 'GET') {
       const camera = home.cameraFor(user, id, action === 'video' ? 'view' : 'listen');
-      res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' });
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'cache-control': 'no-store',
+        ...(action === 'audio' ? { 'x-audio-rate': String(gateway.soundRate(camera)) } : {}),
+      });
       res.flushHeaders();
       const sink = { backlog: () => res.writableLength, write: (chunk: Uint8Array) => void res.write(chunk), end: () => void res.end() };
       req.on('close', () => void gateway.stop(sink));

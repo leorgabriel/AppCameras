@@ -742,8 +742,17 @@ function stopRec(discard) {
 $('rec').onclick = () => {
   if (recorder) return stopRec(false);
   try {
-    const type = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t)) || 'video/webm';
-    recorder = new MediaRecorder($('view').captureStream(15), { mimeType: type });
+    // The sound is recorded too, even when nobody listens to it.
+    if (!sound && canHear()) startSound(false);
+    const stream = $('view').captureStream(15);
+    const track = sound?.tap.stream.getAudioTracks()[0];
+    if (track) stream.addTrack(track);
+    const types = track
+      ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']
+      : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
+    const type = types.find(t => MediaRecorder.isTypeSupported(t)) || 'video/webm';
+    const extension = type.startsWith('video/mp4') ? 'mp4' : 'webm';
+    recorder = new MediaRecorder(stream, { mimeType: type });
     recChunks = [];
     recDiscard = false;
     recorder.ondataavailable = e => e.data.size && recChunks.push(e.data);
@@ -753,7 +762,8 @@ $('rec').onclick = () => {
       recChunks = [];
       $('rec').classList.remove('on');
       $('rec').querySelector('span').textContent = 'Gravar';
-      if (!recDiscard && chunks.length) saveBlob(new Blob(chunks, { type }), `${live?.camera.name ?? 'camera'}-${stampName()}.webm`);
+      if (sound && !hearing()) stopSound(); // it was there only for the recording
+      if (!recDiscard && chunks.length) saveBlob(new Blob(chunks, { type }), `${live?.camera.name ?? 'camera'}-${stampName()}.${extension}`);
     };
     recorder.start();
     $('rec').classList.add('on');
@@ -826,11 +836,19 @@ async function loadMotion(camera) {
   }
 }
 
+const SOUND_RECORD = 8; // a clip record holding [u16 samples per second][A-law], not a picture
 async function playMotion(camera, start) {
+  // Made before anything is awaited: phones only let sound start from the tap itself.
+  const context = window.AudioContext && camera.permissions.listen ? new AudioContext() : null;
+  context?.resume();
   const stream = await streamCodec(camera);
-  if (!stream) return videoStatus(NO_DECODER);
+  if (!stream) {
+    context?.close();
+    return videoStatus(NO_DECODER);
+  }
   closeLive();
   const abort = (playing = new AbortController());
+  abort.signal.addEventListener('abort', () => context?.close());
   const current = (live = { camera, abort, codec: stream.wire, decoder: null, waiting: true, clip: true });
   $('live-return').hidden = false;
   badge(`DETECÇÃO · ${clock(start)}`, true);
@@ -842,14 +860,27 @@ async function playMotion(camera, start) {
     if (!reply.ok) throw new Error('o clipe não está mais disponível');
     const bytes = new Uint8Array(await reply.arrayBuffer());
     const view = new DataView(bytes.buffer);
-    const began = performance.now();
+    const pictures = [], sounds = [];
     for (let at = 0; at + 9 <= bytes.length; ) {
-      const length = view.getUint32(at), offset = view.getUint32(at + 5);
+      const length = view.getUint32(at), offset = view.getUint32(at + 5), flags = bytes[at + 4];
       if (at + 9 + length > bytes.length) break;
-      await wait(began + offset - performance.now(), abort.signal);
-      if (abort.signal.aborted) return;
-      decode(current, bytes[at + 4], (stamp += 66000), bytes.slice(at + 9, at + 9 + length));
+      (flags & SOUND_RECORD ? sounds : pictures).push({ flags, offset, at: at + 9, length });
       at += 9 + length;
+    }
+    // The sound is all handed to the audio clock at once, each piece at its time.
+    const began = performance.now();
+    if (context && sounds.length) {
+      const zero = context.currentTime + 0.05;
+      const play = soundQueue(context, [context.destination]);
+      for (const s of sounds.sort((a, b) => a.offset - b.offset)) {
+        const rate = view.getUint16(s.at);
+        play(bytes.subarray(s.at + 2, s.at + s.length), rate, zero + s.offset / 1000);
+      }
+    }
+    for (const p of pictures) {
+      await wait(began + p.offset - performance.now(), abort.signal);
+      if (abort.signal.aborted) return;
+      decode(current, p.flags, (stamp += 66000), bytes.slice(p.at, p.at + p.length));
     }
     if (live === current) videoStatus('');
   } catch (error) {
@@ -925,48 +956,105 @@ for (const pad of document.querySelectorAll('#dpad .pad')) {
   pad.onpointerup = pad.onpointercancel = pad.onlostpointercapture = () => hold(null);
 }
 
-/* ---------- sound (G.711 A-law, 16 kHz) ---------- */
+/* ---------- sound (G.711 A-law, 8 kHz on the cameras measured) ---------- */
 const ALAW = Float32Array.from({ length: 256 }, (_, i) => {
   const b = i ^ 0x55, segment = (b & 0x70) >> 4, low = (b & 0x0f) << 4;
   const value = segment ? (low + 0x108) << (segment - 1) : low + 8;
   return (b & 0x80 ? value : -value) / 32768;
 });
-let sound = null; // { context, abort }
+/*
+ * Cheap camera microphones are very quiet: peaks around -55 dBFS, -35 dBFS at
+ * best (measured on both cameras). An automatic gain raises them, up to a limit
+ * so the hiss of a silent room does not come up to full volume, and a soft
+ * limiter keeps sudden loud sounds from clipping.
+ */
+const SOUND_TARGET = 0.3; // peak level the gain aims for
+const SOUND_MAX_GAIN = 40; // +32 dB at most
+const SOUND_MIN_RATE = 22050; // older Safari refuses audio buffers slower than this
+const SOUND_RATE = 8000; // when the server does not say
+function soundShaper() {
+  let level = 0, gain = 1, last = 0;
+  return (bytes, rate) => {
+    const release = Math.exp(-1 / (2 * rate)); // the level falls back over ~2 s
+    const follow = 1 - Math.exp(-1 / (0.2 * rate)); // the gain settles within ~0.2 s
+    const factor = Math.ceil(SOUND_MIN_RATE / rate);
+    const samples = new Float32Array(bytes.length * factor);
+    for (let i = 0; i < bytes.length; i++) {
+      const x = ALAW[bytes[i]];
+      level = Math.max(Math.abs(x), level * release);
+      gain += (Math.min(SOUND_MAX_GAIN, SOUND_TARGET / Math.max(level, 1e-4)) - gain) * follow;
+      const y = Math.tanh(x * gain);
+      for (let k = 1; k <= factor; k++) samples[i * factor + k - 1] = last + ((y - last) * k) / factor;
+      last = y;
+    }
+    return { samples, rate: rate * factor };
+  };
+}
+/** Plays shaped sound chunks one after the other on `context`, into `outputs`. */
+function soundQueue(context, outputs) {
+  const shape = soundShaper();
+  let at = 0;
+  return (bytes, rate, when = null) => {
+    const { samples, rate: outRate } = shape(bytes, rate);
+    const buffer = context.createBuffer(1, samples.length, outRate);
+    buffer.copyToChannel(samples, 0);
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    for (const output of outputs) source.connect(output);
+    if (when !== null) return source.start(Math.max(when, context.currentTime));
+    const lead = at - context.currentTime;
+    if (lead > 0.5) return; // skip rather than fall behind
+    if (lead < 0) at = context.currentTime + 0.12;
+    source.start(at);
+    at += buffer.duration;
+  };
+}
+
+// Live sound goes to the speakers, and to the recording while one runs.
+let sound = null; // { context, abort, speakers: GainNode, tap: MediaStreamAudioDestinationNode }
+const hearing = () => !!sound && sound.speakers.gain.value > 0;
 function stopSound() {
   sound?.abort.abort();
   sound?.context.close();
   sound = null;
   $('sound').classList.remove('on');
 }
-$('sound').onclick = async () => {
-  if (sound) return stopSound();
-  if (!live) return;
-  const context = new AudioContext(); // inside the tap, so phones unlock it
+function setSpeakers(on) {
+  sound.speakers.gain.value = on ? 1 : 0;
+  $('sound').classList.toggle('on', on);
+}
+/** Must run inside a tap: phones only let sound start from one. */
+function startSound(speakersOn) {
+  const context = new AudioContext();
   context.resume();
-  const current = (sound = { context, abort: new AbortController() });
-  $('sound').classList.add('on');
-  try {
-    const reader = (await api(`/api/cameras/${live.camera.id}/audio`, { signal: current.abort.signal })).body.getReader();
-    let at = 0;
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const lead = at - context.currentTime;
-      if (lead > 0.5) continue; // skip rather than fall behind
-      if (lead < 0) at = context.currentTime + 0.12;
-      const buffer = context.createBuffer(1, value.length, 16000);
-      const samples = buffer.getChannelData(0);
-      for (let i = 0; i < value.length; i++) samples[i] = ALAW[value[i]];
-      const source = context.createBufferSource();
-      source.buffer = buffer;
-      source.connect(context.destination);
-      source.start(at);
-      at += buffer.duration;
+  const speakers = context.createGain();
+  speakers.connect(context.destination);
+  const tap = context.createMediaStreamDestination();
+  const current = (sound = { context, abort: new AbortController(), speakers, tap });
+  setSpeakers(speakersOn);
+  (async () => {
+    try {
+      const reply = await api(`/api/cameras/${live.camera.id}/audio`, { signal: current.abort.signal });
+      const rate = Number(reply.headers.get('x-audio-rate')) || SOUND_RATE;
+      const play = soundQueue(context, [speakers, tap]);
+      const reader = reply.body.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        play(value, rate);
+      }
+      if (sound === current) stopSound();
+    } catch (error) {
+      if (error.name !== 'AbortError') $('status').textContent = `som: ${error.message}`;
     }
-    if (sound === current) stopSound();
-  } catch (error) {
-    if (error.name !== 'AbortError') $('status').textContent = `som: ${error.message}`;
-  }
+  })();
+  return current;
+}
+const canHear = () => !!live && !live.clip && live.camera.capabilities.sound && live.camera.permissions.listen;
+$('sound').onclick = () => {
+  if (hearing()) return recorder ? setSpeakers(false) : stopSound();
+  if (sound) return setSpeakers(true);
+  if (canHear()) startSound(true);
 };
 
 /* ---------- talk ---------- */

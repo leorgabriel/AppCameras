@@ -3,7 +3,7 @@
 // are watched; detection runs on the camera, so idle cost is just a long poll.
 import { MOTION_LINGER_MS, MOTION_MAX_AGE_MS, MOTION_MAX_EVENTS, MOTION_MAX_MS } from '../constants.ts';
 import type { Camera } from '../domain/camera.ts';
-import { clipClock, expired, frameRecord, type Segment } from '../domain/recording.ts';
+import { clipClock, expired, frameRecord, soundRecord, soundSync, type Segment } from '../domain/recording.ts';
 import type { Clock, SegmentWriter, VideoSource } from './ports.ts';
 import { watchMotion, type MotionWatch } from '../infrastructure/motion-events.ts';
 import type { MotionStore } from '../infrastructure/motion-store.ts';
@@ -31,6 +31,8 @@ type Capture = {
    * seconds from before the motion): the camera's clock says when each was taken.
    */
   clock: (time: number) => number;
+  /** Lines the sound up with the pictures. */
+  sync: ReturnType<typeof soundSync>;
 };
 
 export function createMotion(options: MotionOptions) {
@@ -77,8 +79,23 @@ export function createMotion(options: MotionOptions) {
       endAt: start + MOTION_LINGER_MS,
       hardStop: setTimeout(() => finish(camera.id), MOTION_MAX_MS),
       clock: clipClock(),
+      sync: soundSync(),
     };
     captures.set(camera.id, capture);
+    const fail = (error: unknown) => {
+      log(`motion clip of camera ${camera.id}: ${(error as Error).message}`);
+      finish(camera.id);
+    };
+    const sound = (data: Uint8Array, time: number, rate: number, arrived = now()) => {
+      if (captures.get(camera.id) !== capture || !capture.writer) return;
+      const offset = capture.sync.sound(time, rate, arrived);
+      if (offset === null) return;
+      try {
+        capture.writer.write(soundRecord(data, rate, offset));
+      } catch (error) {
+        fail(error);
+      }
+    };
     capture.stream = source.open(camera, frame => {
       if (captures.get(camera.id) !== capture) return;
       if (frame.damaged) return void (capture.waitingKey = true);
@@ -93,12 +110,13 @@ export function createMotion(options: MotionOptions) {
           store.saveThumb(camera.id, start, frame.data);
           capture.gotThumb = true;
         }
-        capture.writer.write(frameRecord(frame.data, frame.key, frame.time === undefined ? now() - start : capture.clock(frame.time)));
+        const offset = frame.time === undefined ? now() - start : capture.clock(frame.time);
+        capture.sync.picture(offset, frame.arrived ?? now());
+        capture.writer.write(frameRecord(frame.data, frame.key, offset));
       } catch (error) {
-        log(`motion clip of camera ${camera.id}: ${(error as Error).message}`);
-        finish(camera.id);
+        fail(error);
       }
-    });
+    }, s => sound(s.data, s.time, s.rate, s.arrived));
   };
 
   const onMotion = (camera: Camera, active: boolean) => {

@@ -2,8 +2,6 @@
 import os from 'node:os';
 
 import {
-  AUDIO_REORDER_MS,
-  AUDIO_STREAM,
   capabilitiesFrom,
   diagnose,
   discoverCameras,
@@ -23,6 +21,7 @@ import {
 import { nodePlatform } from '@camapp/core/node';
 
 import {
+  DEFAULT_SOUND_RATE,
   DIAGNOSIS_SECONDS,
   MAX_AUDIO_BACKLOG,
   MAX_PENDING_TIMES,
@@ -49,14 +48,17 @@ export const ownAddresses = (interfaces = os.networkInterfaces()): string[] =>
 
 /** A video session for the recorder, on the same stream the viewers get. */
 export const cameraVideoSource = (log: (line: string) => void = console.log): VideoSource => ({
-  open(camera, onFrame) {
-    const session = new RtspSession(nodePlatform, {
+  open(camera, onFrame, onSound) {
+    const session: RtspSession = new RtspSession(nodePlatform, {
       host: camera.host,
       user: camera.user,
       password: camera.password,
       path: camera.capabilities.videoPath,
       reorderMs: VIDEO_REORDER_MS,
+      // Sound rides in the same session: these cameras refuse a third one.
+      withAudio: !!onSound && camera.capabilities.sound,
       onVideo: onFrame,
+      onAudio: (data, time) => onSound?.({ data, time, rate: session.audioRate }),
     });
     const started = session.start().catch(error => log(`video of camera ${camera.id}: ${(error as Error).message}`));
     // Stopping during the handshake would leave the camera streaming.
@@ -150,27 +152,16 @@ export function createCameraGateway(
     /** Video: see relayVideo. Audio is raw A-law. */
     async relay(camera: Camera, media: 'video' | 'audio', userId: string, sink: MediaSink, h264 = false): Promise<void> {
       if (media === 'video') return relayVideo(camera, userId, sink, h264);
-      const session = new RtspSession(nodePlatform, {
-        host: camera.host,
-        user: camera.user,
-        password: camera.password,
-        path: AUDIO_STREAM,
-        media,
-        reorderMs: AUDIO_REORDER_MS,
-        onAudio: payload => {
-          if (sink.backlog() < MAX_AUDIO_BACKLOG) sink.write(payload);
-        },
+      // Raw A-law from the shared session, at the rate `soundRate` tells.
+      const session = feeds.hear(camera, sound => {
+        if (sink.backlog() < MAX_AUDIO_BACKLOG) sink.write(sound.data);
       });
       viewers.set(sink, { userId, session, converter: null });
-      try {
-        await session.start();
-      } catch (error) {
-        log(`${media} of camera ${camera.id}: ${(error as Error).message}`);
-        await stop(sink);
-        sink.end();
-      }
     },
     stop,
+
+    /** Samples per second of a camera's sound; the usual G.711 8000 until some arrives. */
+    soundRate: (camera: Camera): number => feeds.soundRate(camera.id) || DEFAULT_SOUND_RATE,
 
     move(camera: Camera, direction: Direction | null | 'halt'): boolean {
       if (!camera.capabilities.ptz) return false;

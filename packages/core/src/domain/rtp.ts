@@ -4,7 +4,7 @@ import { concat } from './bytes.ts';
 /** One picture. `time` is its RTP timestamp (90 kHz clock, wraps at 2^32). */
 export type VideoFrame = { key: boolean; damaged: boolean; data: Uint8Array; time: number };
 
-const rtpTime = (packet: Uint8Array): number => ((packet[4] << 24) | (packet[5] << 16) | (packet[6] << 8) | packet[7]) >>> 0;
+export const rtpTime = (packet: Uint8Array): number => ((packet[4] << 24) | (packet[5] << 16) | (packet[6] << 8) | packet[7]) >>> 0;
 
 const START = Uint8Array.of(0, 0, 0, 1);
 

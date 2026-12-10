@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { createRecorder } from '../../src/application/recorder.ts';
 import { SEGMENT_MS, STALL_MS } from '../../src/constants.ts';
 import type { Camera } from '../../src/domain/camera.ts';
-import { clipClock, expired } from '../../src/domain/recording.ts';
+import { clipClock, expired, SOUND_RECORD, soundRecord, soundSync } from '../../src/domain/recording.ts';
 import { createRecordingStore } from '../../src/infrastructure/recording-store.ts';
 
 type Frame = { data: Uint8Array; key: boolean; damaged: boolean };
@@ -110,4 +110,23 @@ test('a clip keeps the timing of the camera clock, across a wrap and a new sessi
   // a new session starts its clock anywhere: carry on, never jump back
   assert.equal(clock(0x40000000), 167);
   assert.equal(clock(0x40000000 + 83 * 90), 250);
+});
+
+test('a sound record says its rate before the samples', () => {
+  const record = Buffer.from(soundRecord(Uint8Array.of(0xd5, 0x55, 0xd4), 8000, 1234));
+  assert.deepEqual([record.readUInt32BE(0), record[4], record.readUInt32BE(5), record.readUInt16BE(9)], [5, SOUND_RECORD, 1234, 8000]);
+  assert.deepEqual([...record.subarray(11)], [0xd5, 0x55, 0xd4]);
+});
+
+test('sound is lined up with the pictures by the least delayed of each', () => {
+  const sync = soundSync();
+  assert.equal(sync.sound(0, 8000, 1000), null, 'no picture yet');
+  // pictures taken every 100 ms from our time 10 000; one came 1.5 s late (a keyframe burst)
+  sync.picture(0, 11_500);
+  sync.picture(100, 10_100);
+  sync.picture(200, 10_200);
+  // sound taken from our time 9 900 (before the first picture) on, 40 ms a packet, a little late
+  assert.equal(sync.sound(5000, 8000, 9_930), null, 'from before the first picture');
+  assert.equal(sync.sound(5000 + 320 * 5, 8000, 10_130), 130);
+  assert.equal(sync.sound(5000 + 320 * 6, 8000, 10_200), 170, 'a late packet keeps its own time');
 });

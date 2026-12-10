@@ -1,7 +1,7 @@
 // One RTSP session carrying one track over RTP/UDP.
 import { ascii, concat, latin1 } from '../domain/bytes.ts';
-import { H264Depacketizer, HevcDepacketizer, Reorder, payloadOf, type VideoFrame } from '../domain/rtp.ts';
-import { DEFAULT_USER, DISCOVERY_CONNECT_MS, DISCOVERY_REPLY_MS, RTSP_KEEPALIVE_MS, RTSP_PORT, RTSP_TIMEOUT_MS, TEARDOWN_WAIT_MS, VIDEO_REORDER_MS } from '../constants.ts';
+import { H264Depacketizer, HevcDepacketizer, Reorder, payloadOf, rtpTime, type VideoFrame } from '../domain/rtp.ts';
+import { AUDIO_REORDER_MS, DEFAULT_USER, DISCOVERY_CONNECT_MS, DISCOVERY_REPLY_MS, RTSP_KEEPALIVE_MS, RTSP_PORT, RTSP_TIMEOUT_MS, TEARDOWN_WAIT_MS, VIDEO_REORDER_MS } from '../constants.ts';
 import { sleep, type Platform, type TcpConnection, type UdpPair } from '../application/ports.ts';
 
 export type Reply = { status: number; headers: Record<string, string>; body: string };
@@ -13,12 +13,18 @@ export type RtspOptions = {
   password: string;
   path: string;
   media?: 'video' | 'audio';
+  /** With video: also the audio track, in the same session, when it is G.711 A-law. */
+  withAudio?: boolean;
   reorderMs?: number;
   timeoutMs?: number;
   log?: (line: string) => void;
   onVideo?: (frame: VideoFrame) => void;
-  onAudio?: (payload: Uint8Array) => void;
+  /** A-law samples, with the packet's RTP timestamp (clock: `audioRate`). */
+  onAudio?: (payload: Uint8Array, time: number) => void;
 };
+
+/** Samples per second of a G.711 A-law track (`a=rtpmap:8 PCMA/8000`), 0 if it is something else. */
+export const pcmaRate = (section: string): number => Number(/a=rtpmap:\d+\s+PCMA\/(\d+)/i.exec(section)?.[1] ?? 0);
 
 export class RtspError extends Error {
   status: number;
@@ -68,6 +74,10 @@ export class RtspSession {
   sdp = '';
   /** Filled by start(): the video codec the camera streams. */
   videoCodec: 'h264' | 'h265' = 'h265';
+  /** Filled by start(): samples per second of the A-law audio, 0 without audio. */
+  audioRate = 0;
+  private audioUdp: UdpPair | null = null;
+  private audioReorder: Reorder;
   private video: { push(p: Uint8Array): void; gap(): void } | null = null;
   private platform: Platform;
   private options: RtspOptions;
@@ -92,13 +102,16 @@ export class RtspSession {
       options.reorderMs ?? VIDEO_REORDER_MS,
       packet => {
         if ((options.media ?? 'video') === 'video') this.video?.push(packet);
-        else {
-          const { start, end } = payloadOf(packet);
-          options.onAudio?.(packet.slice(start, end));
-        }
+        else this.sound(packet);
       },
       () => this.video?.gap(),
     );
+    this.audioReorder = new Reorder(AUDIO_REORDER_MS, packet => this.sound(packet), () => undefined);
+  }
+
+  private sound(packet: Uint8Array): void {
+    const { start, end } = payloadOf(packet);
+    this.options.onAudio?.(packet.slice(start, end), rtpTime(packet));
   }
 
   get lost(): number {
@@ -139,6 +152,8 @@ export class RtspSession {
     this.session = (setup.headers.session ?? '').split(';')[0].trim();
     const server = /server_port=(\d+)/.exec(setup.headers.transport ?? '');
     if (server) this.udp.send(new Uint8Array(4), Number(server[1]), this.options.host);
+    if (media === 'video' && this.options.withAudio) await this.setupAudio(describe.body);
+    else if (media === 'audio') this.audioRate = pcmaRate(section);
     // Some cameras refuse PLAY on a URL with a trailing slash.
     await this.request('PLAY', this.url, { Range: 'npt=0.000-' });
     this.options.log?.(`${media}: playing ${this.options.path}`);
@@ -155,8 +170,38 @@ export class RtspSession {
       await Promise.race([this.request('TEARDOWN', this.url).catch(() => undefined), sleep(TEARDOWN_WAIT_MS)]);
     }
     this.reorder.close();
+    this.audioReorder.close();
     this.tcp?.close();
     this.udp?.close();
+    this.audioUdp?.close();
+  }
+
+  /**
+   * Sound in the video's session: cheap cameras refuse a third session (seen
+   * answering PLAY with 250), so a separate one for sound is best avoided.
+   */
+  private async setupAudio(sdp: string): Promise<void> {
+    const section = sdp.split(/^m=/m).find(s => s.startsWith('audio'));
+    const rate = section ? pcmaRate(section) : 0;
+    if (!section || !rate) return;
+    const udp = (this.audioUdp = await this.platform.openUdpPair());
+    udp.onRtp((data, from) => {
+      if (from === this.options.host) this.audioReorder.push(data);
+    });
+    const control = /a=control:(\S+)/.exec(section)?.[1] ?? '';
+    try {
+      const setup = await this.request('SETUP', control.startsWith('rtsp://') ? control : `${this.url}/${control}`, {
+        Transport: `RTP/AVP;unicast;client_port=${udp.port}-${udp.port + 1}`,
+      });
+      const server = /server_port=(\d+)/.exec(setup.headers.transport ?? '');
+      if (server) udp.send(new Uint8Array(4), Number(server[1]), this.options.host);
+      this.audioRate = rate;
+    } catch (error) {
+      // The picture matters more: carry on without sound.
+      this.options.log?.(`audio: ${(error as Error).message}`);
+      udp.close();
+      this.audioUdp = null;
+    }
   }
 
   private receive(data: Uint8Array): void {

@@ -2,13 +2,16 @@
 // viewers, the recorder, motion clips and previews. Cheap cameras on Wi-Fi
 // struggle with two streams at once, and each new session must wait for the
 // next keyframe (4 s apart on some cameras). A feed keeps the pictures since
-// the last keyframe, so a newcomer gets a picture at once.
-import { FEED_CACHE_BYTES, FEED_LINGER_MS, PREVIEW_WAIT_MS, STALL_MS } from '../constants.ts';
+// the last keyframe, so a newcomer gets a picture at once. Sound comes in the
+// same session, for whoever listens.
+import { FEED_CACHE_BYTES, FEED_LINGER_MS, FEED_SOUND_MS, PREVIEW_WAIT_MS, STALL_MS } from '../constants.ts';
 import type { Camera } from '../domain/camera.ts';
-import type { Clock, SourceFrame, VideoSource } from './ports.ts';
+import type { Clock, SourceFrame, SourceSound, VideoSource } from './ports.ts';
 
 /** `replay` is true for the stored pictures a newcomer gets first. */
 export type FeedListener = (frame: SourceFrame, replay: boolean) => void;
+/** `replay` is true for the stored sound a newcomer gets first. */
+export type SoundListener = (sound: SourceSound, replay: boolean) => void;
 
 export type FeedOptions = {
   /** Cameras to keep a session open for even with nobody watching. */
@@ -22,9 +25,14 @@ type Feed = {
   camera: Camera;
   stream: { stop(): Promise<void> } | null;
   listeners: Set<FeedListener>;
+  hearers: Set<SoundListener>;
   /** The last keyframe and what followed it; empty after a loss. */
   gop: SourceFrame[];
   gopBytes: number;
+  /** The last few seconds of sound. */
+  sounds: SourceSound[];
+  /** Samples per second of the sound, 0 until some arrives. */
+  rate: number;
   /** Last time a picture arrived, or the session was opened. */
   heard: number;
   /** When the last listener left. */
@@ -38,6 +46,8 @@ const sameSession = (a: Camera, b: Camera) =>
 export function createFeeds(source: VideoSource, options: FeedOptions = {}) {
   const { warm = () => [], lingerMs = FEED_LINGER_MS, now = Date.now, log = () => {} } = options;
   const feeds = new Map<string, Feed>();
+
+  const listening = (feed: Feed) => feed.listeners.size + feed.hearers.size > 0;
 
   const receive = (feed: Feed, frame: SourceFrame) => {
     feed.heard = now();
@@ -55,13 +65,24 @@ export function createFeeds(source: VideoSource, options: FeedOptions = {}) {
     for (const listener of feed.listeners) listener(frame, false);
   };
 
+  const receiveSound = (feed: Feed, sound: SourceSound) => {
+    feed.rate = sound.rate;
+    feed.sounds.push(sound);
+    while (sound.arrived! - feed.sounds[0].arrived! > FEED_SOUND_MS) feed.sounds.shift();
+    for (const hearer of feed.hearers) hearer(sound, false);
+  };
+
   const open = (feed: Feed) => {
     feed.heard = now();
     feed.gop = [];
     feed.gopBytes = 0;
-    const stream = source.open(feed.camera, frame => {
-      if (feed.stream === stream && feeds.get(feed.camera.id) === feed) receive(feed, frame);
-    });
+    feed.sounds = [];
+    const current = () => feed.stream === stream && feeds.get(feed.camera.id) === feed;
+    const stream = source.open(
+      feed.camera,
+      frame => current() && receive(feed, { ...frame, arrived: now() }),
+      sound => current() && receiveSound(feed, { ...sound, arrived: now() }),
+    );
     feed.stream = stream;
   };
 
@@ -73,12 +94,15 @@ export function createFeeds(source: VideoSource, options: FeedOptions = {}) {
     return stream?.stop() ?? Promise.resolve();
   };
 
-  const blank = (camera: Camera, listeners: Set<FeedListener>): Feed => ({
+  const blank = (camera: Camera, listeners = new Set<FeedListener>(), hearers = new Set<SoundListener>()): Feed => ({
     camera,
     stream: null,
     listeners,
+    hearers,
     gop: [],
     gopBytes: 0,
+    sounds: [],
+    rate: 0,
     heard: now(),
     idleSince: now(),
   });
@@ -87,17 +111,20 @@ export function createFeeds(source: VideoSource, options: FeedOptions = {}) {
     let feed = feeds.get(camera.id);
     if (feed && !sameSession(feed.camera, camera)) {
       // Listeners move to the new session; they will see a jump to its first keyframe.
-      const listeners = feed.listeners;
+      const { listeners, hearers } = feed;
       void close(camera.id);
-      feed = undefined;
-      feeds.set(camera.id, (feed = blank(camera, listeners)));
+      feeds.set(camera.id, (feed = blank(camera, listeners, hearers)));
       open(feed);
     }
     if (!feed) {
-      feeds.set(camera.id, (feed = blank(camera, new Set())));
+      feeds.set(camera.id, (feed = blank(camera)));
       open(feed);
     }
     return feed;
+  };
+
+  const leave = (feed: Feed) => {
+    if (!listening(feed)) feed.idleSince = now();
   };
 
   /** Pictures of `camera` until `stop`; with `replay`, starting from the last keyframe. */
@@ -105,19 +132,32 @@ export function createFeeds(source: VideoSource, options: FeedOptions = {}) {
     const feed = feedFor(camera);
     if (replay) for (const frame of feed.gop) listener(frame, true);
     feed.listeners.add(listener);
-    return {
-      stop: async () => {
-        if (!feed.listeners.delete(listener)) return;
-        if (!feed.listeners.size) feed.idleSince = now();
-      },
-    };
+    return { stop: async () => void (feed.listeners.delete(listener) && leave(feed)) };
+  };
+
+  /** Sound of `camera` until `stop`; with `replay`, starting a few seconds back. */
+  const hear = (camera: Camera, hearer: SoundListener, replay = false): { stop(): Promise<void> } => {
+    const feed = feedFor(camera);
+    if (replay) for (const sound of feed.sounds) hearer(sound, true);
+    feed.hearers.add(hearer);
+    return { stop: async () => void (feed.hearers.delete(hearer) && leave(feed)) };
   };
 
   return {
     watch,
+    hear,
+
+    /** Samples per second of the camera's sound, 0 if none has come. */
+    soundRate: (cameraId: string): number => feeds.get(cameraId)?.rate ?? 0,
 
     /** The same feeds, seen as a plain video source. */
-    source: (replay: boolean): VideoSource => ({ open: (camera, onFrame) => watch(camera, frame => onFrame(frame), replay) }),
+    source: (replay: boolean): VideoSource => ({
+      open(camera, onFrame, onSound) {
+        const pictures = watch(camera, frame => onFrame(frame), replay);
+        const sound = onSound && hear(camera, s => onSound(s), replay);
+        return { stop: () => Promise.all([pictures.stop(), sound?.stop()]).then(() => undefined) };
+      },
+    }),
 
     /** The newest keyframe: the stored one, or the next to come. */
     keyframe(camera: Camera, waitMs = PREVIEW_WAIT_MS): Promise<Uint8Array | null> {
@@ -139,7 +179,7 @@ export function createFeeds(source: VideoSource, options: FeedOptions = {}) {
       const wanted = new Map(warm().map(camera => [camera.id, camera] as const));
       for (const camera of wanted.values()) feedFor(camera);
       for (const [id, feed] of [...feeds]) {
-        const needed = feed.listeners.size > 0 || wanted.has(id);
+        const needed = listening(feed) || wanted.has(id);
         if (!needed && now() - feed.idleSince >= lingerMs) {
           void close(id);
           continue;

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { createFeeds } from '../../src/application/feeds.ts';
-import type { SourceFrame } from '../../src/application/ports.ts';
+import type { SourceFrame, SourceSound } from '../../src/application/ports.ts';
 import { FEED_LINGER_MS, STALL_MS } from '../../src/constants.ts';
 import type { Camera } from '../../src/domain/camera.ts';
 
@@ -10,12 +10,13 @@ const camera = (id = 'c1', password = 'x') => ({ id, host: '192.168.1.9', passwo
 const frame = (byte: number, key = false, damaged = false): SourceFrame => ({ data: Uint8Array.of(byte), key, damaged, time: byte * 7500 });
 
 function setup(warm: Camera[] = []) {
-  const world = { time: 0, opened: 0, stopped: 0, push: (_: SourceFrame) => {} };
+  const world = { time: 0, opened: 0, stopped: 0, push: (_: SourceFrame) => {}, sound: (_: SourceSound) => {} };
   const feeds = createFeeds(
     {
-      open(_camera, onFrame) {
+      open(_camera, onFrame, onSound) {
         world.opened++;
         world.push = onFrame;
+        world.sound = onSound ?? (() => {});
         return { stop: async () => void world.stopped++ };
       },
     },
@@ -101,4 +102,37 @@ test('a preview takes the stored keyframe, or waits for the next one', async () 
   assert.deepEqual([...(await waiting)!], [2]);
   assert.deepEqual([...(await feeds.keyframe(camera()))!], [2]);
   assert.equal(world.opened, 1);
+});
+
+const sound = (byte: number): SourceSound => ({ data: Uint8Array.of(byte), time: byte * 320, rate: 8000 });
+
+test('sound comes in the same session, and a newcomer may get the last seconds of it', () => {
+  const { world, feeds } = setup();
+  feeds.watch(camera(), () => {});
+  const live: number[] = [];
+  feeds.hear(camera(), s => live.push(s.data[0]));
+  world.sound(sound(1));
+  world.time += 7000; // older than what is kept
+  world.sound(sound(2));
+  world.sound(sound(3));
+  const late: [number, boolean][] = [];
+  feeds.hear(camera(), (s, replay) => late.push([s.data[0], replay]), true);
+  world.sound(sound(4));
+  assert.equal(world.opened, 1);
+  assert.deepEqual(live, [1, 2, 3, 4]);
+  assert.deepEqual(late, [[2, true], [3, true], [4, false]]);
+  assert.equal(feeds.soundRate('c1'), 8000);
+});
+
+test('someone listening keeps the session open', async () => {
+  const { world, feeds } = setup();
+  const listener = feeds.hear(camera(), () => {});
+  world.time += FEED_LINGER_MS;
+  world.push(frame(1, true));
+  feeds.tick();
+  assert.equal(world.stopped, 0);
+  await listener.stop();
+  world.time += FEED_LINGER_MS;
+  feeds.tick();
+  assert.equal(world.stopped, 1);
 });

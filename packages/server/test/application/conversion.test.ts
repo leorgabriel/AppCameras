@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { createConversion } from '../../src/application/conversion.ts';
 import { MAX_CONVERSIONS } from '../../src/constants.ts';
 import { splitPictures } from '../../src/domain/h264.ts';
-import { frameRecord } from '../../src/domain/recording.ts';
+import { frameRecord, SOUND_RECORD, soundRecord } from '../../src/domain/recording.ts';
 import { ffmpegTranscoder } from '../../src/infrastructure/ffmpeg.ts';
 
 const nal = (type: number, ...body: number[]) => [0, 0, 0, 1, type, ...body];
@@ -31,6 +31,28 @@ test('runs only a few converters at once, and frees them', async () => {
   finish[0]();
   await new Promise(resolve => setImmediate(resolve));
   conversion.open(() => {});
+});
+
+test('a clip keeps its sound: only the pictures go through the converter', async () => {
+  const pushed: number[] = [];
+  const conversion = createConversion({
+    start(onPicture) {
+      let finish = () => {};
+      const done = new Promise<void>(resolve => (finish = resolve));
+      return {
+        done,
+        push: data => (pushed.push(data[0]), onPicture({ data: Uint8Array.of(data[0] + 100), key: data[0] === 1 })),
+        behind: () => false,
+        end: () => finish(),
+        stop() {},
+      };
+    },
+  });
+  const sound = soundRecord(Uint8Array.of(0xd5, 0x55), 8000, 40);
+  const converted = await conversion.segment(Buffer.concat([frameRecord(Uint8Array.of(1), true, 0), sound, frameRecord(Uint8Array.of(2), false, 83)]));
+  assert.deepEqual(pushed, [1, 2], 'no sound reaches the converter');
+  assert.deepEqual(converted.map(r => [r[4], r[9]]), [[1, 101], [0, 102], [SOUND_RECORD, 8000 >> 8]]);
+  assert.deepEqual([...converted[2]], [...sound]);
 });
 
 const has = (...needed: string[]) => {
